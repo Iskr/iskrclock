@@ -896,7 +896,8 @@ function createPlaybackEngine(hooks) {
 
     // ----- classic (backup) signal: Web Audio, works offline -----
     let audioContext = null;
-    let classicInterval = null;
+    let classicBuffer = null;
+    let classicSource = null;
     let classicGain = null;
     let classicVolume = null;
 
@@ -994,6 +995,24 @@ function createPlaybackEngine(hooks) {
         return hooks.getVolume() * 2;
     }
 
+    // Render one three-second period once per context. The audio clock loops it, including
+    // across suspend/resume, so a paused context cannot accumulate scheduled notes.
+    function classicChordBuffer(ctx) {
+        if (classicBuffer) return classicBuffer;
+        const rate = ctx.sampleRate;
+        classicBuffer = ctx.createBuffer(1, 3 * rate, rate);
+        const samples = classicBuffer.getChannelData(0);
+        [523, 659, 784].forEach((frequency, index) => {
+            const offset = Math.round(index * 0.1 * rate);
+            for (let frame = 0; frame < 2 * rate; frame++) {
+                const t = frame / rate;
+                const envelope = t < 0.1 ? t / 0.1 : (2 - t) / 1.9;
+                samples[offset + frame] += 0.1 * envelope * Math.sin(2 * Math.PI * frequency * t);
+            }
+        });
+        return classicBuffer;
+    }
+
     function playClassic(fade) {
         stopClassic();
         const ctx = getAudioContext();
@@ -1013,34 +1032,20 @@ function createPlaybackEngine(hooks) {
         }
         classicGain = gain;
 
-        const frequencies = [523, 659, 784]; // C, E, G
-        const playChord = () => {
-            if (classicGain !== gain) return;
-            const start = ctx.currentTime;
-            frequencies.forEach((freq, index) => {
-                const oscillator = ctx.createOscillator();
-                const noteGain = ctx.createGain();
-                oscillator.type = 'sine';
-                oscillator.frequency.setValueAtTime(freq, start);
-                oscillator.connect(noteGain);
-                noteGain.connect(gain);
-
-                const noteStart = start + index * 0.1;
-                noteGain.gain.setValueAtTime(0, noteStart);
-                noteGain.gain.linearRampToValueAtTime(0.1, noteStart + 0.1);
-                noteGain.gain.linearRampToValueAtTime(0, noteStart + 2);
-                oscillator.start(noteStart);
-                oscillator.stop(noteStart + 2);
-            });
-        };
-
-        playChord();
-        classicInterval = setInterval(playChord, 3000);
+        const source = ctx.createBufferSource();
+        source.buffer = classicChordBuffer(ctx);
+        source.loop = true;
+        source.connect(gain);
+        classicSource = source;
+        source.start();
     }
 
     function stopClassic() {
-        clearInterval(classicInterval);
-        classicInterval = null;
+        if (classicSource) {
+            classicSource.stop();
+            classicSource.disconnect();
+            classicSource = null;
+        }
         if (classicGain) {
             classicGain.disconnect();
             classicGain = null;
