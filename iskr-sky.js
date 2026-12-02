@@ -168,7 +168,8 @@ function astro(doy, t, abs = doy) {
   const h0 = Math.acos(clamp((Math.sin(-0.83 * R) - Math.sin(phi) * Math.sin(decS)) / (Math.cos(phi) * Math.cos(decS)), -1, 1)) / R / 15;
   return { sun, moon, phase, rise: NOON - h0, set: NOON + h0 };
 }
-function palette(doy, t, abs = doy) {
+function palette(doy, t, abs, year) {
+  const lastDay = (Date.UTC(year + 1, 0, 1) - Date.UTC(year, 0, 1)) / 864e5;
   const O = oklch;
   const AS = astro(doy, t, abs), sa = AS.sun.s, ma = AS.moon.s, phase = AS.phase, illum = (1 - Math.cos(phase * 2 * Math.PI)) / 2;
   const D = smooth(-0.04, 0.26, sa), G = gauss(sa, 0.04, 0.085), T = gauss(sa, -0.1, 0.07), N = 1 - smooth(-0.22, -0.02, sa);
@@ -202,8 +203,8 @@ function palette(doy, t, abs = doy) {
     fl: smooth(W * 0.62, W * 0.38, lx), blobA: 0.12 + 0.1 * N,
     fog: 0.12 + 0.62 * gauss(t, AS.rise + 0.4, 1.3) + 0.25 * gauss(t, AS.set + 0.6, 1.5), AS, abs, fogC: mixC(hor, [255, 255, 255], 0.15 + 0.25 * D),
     lake: mixC(mixC(zen, hor, 0.35), [0, 0, 0], 0.35),
-    lit: (t >= 17.75 && t < 23.6) || (t >= 5.6 && t < 7.8) || ((doy >= 354 || doy <= 10) && t >= 16.5) || ((doy === 365 || doy === 1) && t < 1.5),
-    ny: doy >= 354 || doy <= 10, nye: (doy === 365 && t >= 23.4) || (doy === 1 && t < 1.2)
+    lit: (t >= 17.75 && t < 23.6) || (t >= 5.6 && t < 7.8) || ((doy >= 354 || doy <= 10) && t >= 16.5) || ((doy === lastDay || doy === 1) && t < 1.5),
+    ny: doy >= 354 || doy <= 10, nye: (doy === lastDay && t >= 23.4) || (doy === 1 && t < 1.2)
   };
 }
 
@@ -414,7 +415,7 @@ class IskrSky extends HTMLElement {
     this._drawOnce = false;
   }
   _recolor() {
-    const P = this.P = palette(this._doy, this._hour, this._doy + Math.round((Date.UTC(this._year, 0, 1) - Date.UTC(2026, 0, 1)) / 864e5)); this._ch = this._hour;
+    const P = this.P = palette(this._doy, this._hour, this._doy + Math.round((Date.UTC(this._year, 0, 1) - Date.UTC(2026, 0, 1)) / 864e5), this._year); this._ch = this._hour;
     buildMaps(); buildGeo();
     const pr = this.pr, MAP = buildMaps();
     // far layers
