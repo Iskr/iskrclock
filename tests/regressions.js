@@ -19,6 +19,22 @@
         await test('The initial HTML hides uninitialised controls and the first landscape uses local time', () => {
             check(startup.beforeScripts && startup.correctScene, 'incorrect first frame');
         });
+        await test('The landscape already has painted pixels when the app becomes visible', () => {
+            check(startup.paintedAtReveal, 'controls appeared over an empty canvas');
+        });
+        await test('Resizing the landscape leaves a painted bitmap in the same rendering cycle', () => {
+            const previousStyle = sky.style.cssText;
+            const previousWidth = sky.cv.width;
+            try {
+                sky.style.setProperty('width', '271px', 'important');
+                sky.style.setProperty('height', '173px', 'important');
+                sky._resize();
+                check(sky.cv.width !== previousWidth && hasLandscapePixels(sky.cv), 'resize exposed an empty canvas');
+            } finally {
+                sky.style.cssText = previousStyle;
+                sky._resize();
+            }
+        });
         await test('Saved alarm, language and deep link appear while IndexedDB is still pending', () => {
             check(startup.restored, 'interface waited for local audio');
         });
