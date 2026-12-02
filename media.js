@@ -77,15 +77,22 @@ function initDB() {
             return;
         }
         const request = indexedDB.open(DB_NAME, DB_VERSION);
+        let blocked = false;
+        request.onblocked = () => {
+            blocked = true;
+            reject(new Error('Audio database upgrade is blocked by another tab'));
+        };
         request.onerror = () => reject(request.error);
         request.onsuccess = () => {
+            if (blocked) { request.result.close(); return; }
             db = request.result;
+            db.onversionchange = () => db.close();
             resolve(db);
         };
         request.onupgradeneeded = (event) => {
-            db = event.target.result;
-            if (!db.objectStoreNames.contains(STORE_NAME)) {
-                const objectStore = db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
+            const database = event.target.result;
+            if (!database.objectStoreNames.contains(STORE_NAME)) {
+                const objectStore = database.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
                 objectStore.createIndex('stationId', 'stationId', { unique: false });
             }
         };
@@ -106,7 +113,9 @@ function dbRequest(makeRequest) {
             reject(e);
             return;
         }
-        request.onsuccess = () => resolve(request.result);
+        const transaction = request.transaction;
+        transaction.oncomplete = () => resolve(request.result);
+        transaction.onabort = () => reject(transaction.error || new Error('Audio transaction aborted'));
         request.onerror = () => reject(request.error);
     });
 }
@@ -174,6 +183,7 @@ function hostnameOf(url) {
 
 // Kind of a stream URL: 'hls' (.m3u8), 'm3u' (.m3u/.pls playlist or a stored playlist file), 'stream'
 function streamKind(url) {
+    if (/^data:application\/vnd\.apple\.mpegurl[;,]/i.test(url)) return 'hls';
     if (url.startsWith('data:')) return 'm3u';
     if (/\.m3u8($|\?)/i.test(url)) return 'hls';
     if (/\.(m3u|pls)($|\?)/i.test(url)) return 'm3u';
@@ -193,10 +203,11 @@ function parseLinks(text) {
 }
 
 // Parse an M3U / PLS playlist and extract the first stream URL
-async function parsePlaylistFile(url, proxyIndex = 0) {
+async function parsePlaylistFile(url, proxyIndex = 0, signal) {
     let text;
     if (url.startsWith('data:')) {
-        const [header, payload] = url.split(',');
+        const comma = url.indexOf(',');
+        const header = url.slice(0, comma), payload = url.slice(comma + 1);
         if (header.includes(';base64')) {
             const bytes = Uint8Array.from(atob(payload), c => c.charCodeAt(0));
             text = new TextDecoder().decode(bytes);
@@ -206,23 +217,35 @@ async function parsePlaylistFile(url, proxyIndex = 0) {
     } else {
         let response;
         if (url.startsWith('http:')) {
-            response = await fetch(getProxiedURL(url, proxyIndex));
+            response = await fetch(getProxiedURL(url, proxyIndex), { signal });
         } else {
             // https: directly; a server without CORS headers is read through a proxy
             try {
-                response = await fetch(url);
+                response = await fetch(url, { signal });
             } catch (e) {
-                response = await fetch(getProxiedURL(url, proxyIndex));
+                if (signal && signal.aborted) throw e;
+                response = await fetch(getProxiedURL(url, proxyIndex), { signal });
             }
         }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         text = await response.text();
     }
 
+    // Earlier versions stored HLS uploads with the same MIME type as ordinary playlists.
+    if (url.startsWith('data:') && /^#EXT-X-/m.test(text)) {
+        return url.replace(/^data:[^;,]+/i, 'data:application/vnd.apple.mpegurl');
+    }
+
     // M3U: a bare URL per line; PLS: "File1=http://…"
     for (const line of text.split('\n')) {
-        const match = line.trim().match(/^(?:File\d+=)?(https?:\/\/\S+)/i);
-        if (match) return match[1];
+        const value = line.trim();
+        if (!value || /^[#;\[]/.test(value)) continue;
+        const entry = value.match(/^File\d+\s*=\s*(.+)$/i);
+        if (!entry && /^[\w-]+\s*=/.test(value)) continue;
+        try {
+            const stream = new URL(entry ? entry[1] : value, url);
+            if (/^https?:$/.test(stream.protocol)) return stream.href;
+        } catch (e) { /* relative paths in local playlist files have no network base */ }
     }
     const error = new Error('No stream URL found in playlist');
     error.permanent = true;
@@ -252,7 +275,19 @@ function readJSON(key, fallback) {
 
 function loadCustomStations() {
     const stations = readJSON(STATIONS_KEY, []);
-    return Array.isArray(stations) ? stations.filter(s => s && Array.isArray(s.items)) : [];
+    if (!Array.isArray(stations)) return [];
+    return stations.filter(s => s && Array.isArray(s.items)).map(s => ({ ...s, items: s.items.filter(validItem) }));
+}
+
+function validItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    switch (item.k) {
+        case 'youtube': return typeof item.vid === 'string' && !!item.vid;
+        case 'ytlist': return typeof item.list === 'string' && !!item.list;
+        case 'file': return item.fileId != null || typeof item.data === 'string';
+        case 'hls': case 'm3u': case 'stream': return typeof item.url === 'string' && !!item.url;
+        default: return false;
+    }
 }
 
 function saveCustomStations(stations) {
@@ -263,7 +298,7 @@ function newId(prefix) {
     return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
 
-async function migrateOldStation(old, index, dbReady) {
+async function migrateOldStation(old, index, dbReady, created) {
     const station = {
         id: old.id || 'legacy' + index,
         name: old.name || 'Station ' + (index + 1),
@@ -286,6 +321,7 @@ async function migrateOldStation(old, index, dbReady) {
                     }
                     station.items.push(item);
                 }
+                created.push(...station.items.filter(item => item.fileId != null));
             } catch (e) {
                 // The station is retried later from the start: don't leave half of it stored twice
                 await Promise.all(station.items.filter(item => item.fileId != null).map(item => deleteFileFromDB(item.fileId).catch(() => {})));
@@ -333,19 +369,20 @@ async function migrateCustomStations(dbReady) {
 
     let pending = false;
     const migrated = [];
+    const created = [];
     for (let i = 0; i < list.length; i++) {
         const entry = list[i] || {};
         let station = entry;
         if (!Array.isArray(entry.items) || entry.legacy) {
             const old = entry.legacy || entry;
             try {
-                const converted = await migrateOldStation(old, i, dbReady);
+                const converted = await migrateOldStation(old, i, dbReady, created);
                 // Items the user added while the station was waiting for its files stay too
                 station = { ...converted, ...(entry.legacy ? { name: entry.name, shuffle: entry.shuffle, loop: entry.loop } : {}), items: [...converted.items, ...(entry.legacy ? entry.items : [])] };
             } catch (error) {
                 console.warn('⚠️ Station kept for a later migration:', old.name, error);
                 pending = true;
-                station = { id: old.id || 'legacy' + i, name: entry.name || old.name || 'Station ' + (i + 1), items: entry.legacy ? entry.items : [], shuffle: false, loop: true, legacy: old };
+                station = { id: old.id || 'legacy' + i, name: entry.name || old.name || 'Station ' + (i + 1), items: entry.legacy ? entry.items : [], shuffle: !!entry.shuffle, loop: entry.loop !== false, legacy: old };
             }
         }
         migrated.push(station);
@@ -353,8 +390,13 @@ async function migrateCustomStations(dbReady) {
         const oldId = (entry.legacy || entry).id;
         if (oldId) keyMap['custom-' + oldId] = 'custom-' + station.id;
     }
-    saveCustomStations(migrated);
-    localStorage.setItem(SCHEMA_KEY, pending ? '1' : String(SCHEMA_VERSION));
+    try {
+        saveCustomStations(migrated);
+    } catch (error) {
+        await Promise.all(created.map(item => deleteFileFromDB(item.fileId).catch(() => {})));
+        throw error;
+    }
+    try { localStorage.setItem(SCHEMA_KEY, pending ? '1' : String(SCHEMA_VERSION)); } catch (e) { /* advisory */ }
     return keyMap;
 }
 
@@ -424,8 +466,15 @@ function ensureYouTube() {
         });
     }
     return youtubeScript.then(() => youtubePlayerReady ? undefined : new Promise((resolve, reject) => {
-        youtubeReadyWaiters.push(resolve);
-        setTimeout(() => reject(new Error('YouTube player is not ready')), YOUTUBE_READY_TIMEOUT_MS);
+        const ready = () => {
+            clearTimeout(timeout);
+            resolve();
+        };
+        const timeout = setTimeout(() => {
+            youtubeReadyWaiters = youtubeReadyWaiters.filter(waiter => waiter !== ready);
+            reject(new Error('YouTube player is not ready'));
+        }, YOUTUBE_READY_TIMEOUT_MS);
+        youtubeReadyWaiters.push(ready);
     }));
 }
 
@@ -597,6 +646,7 @@ function createAudioAdapter(url, ctx, onDestroy, options = {}) {
     });
     audio.addEventListener('ended', ctx.ended);
     audio.addEventListener('error', () => {
+        if (!ctx.isCurrent()) return;
         if (corsTry) {
             // Maybe the server doesn't allow CORS: play it the usual way, without the glow
             corsTry = false;
@@ -633,6 +683,7 @@ async function createHlsAdapter(url, ctx, proxyIndex = 0) {
         console.warn('⚠️ hls.js unavailable, trying native HLS', e);
     }
 
+    if (!ctx.isCurrent()) return null;
     if (!Hls || !Hls.isSupported()) {
         // Safari / iOS play HLS natively
         if (document.createElement('audio').canPlayType('application/vnd.apple.mpegurl')) {
@@ -693,7 +744,8 @@ function youtubeAdapter(ctx, target) {
             try { youtubePlayer.setVolume(Math.round(v * 100)); } catch (e) { /* player not ready */ }
         },
         destroy: () => {
-            if (youtubeEventTarget === target) youtubeEventTarget = null;
+            if (youtubeEventTarget !== target) return;
+            youtubeEventTarget = null;
             try { youtubePlayer.stopVideo(); } catch (e) { /* ignore */ }
         }
     };
@@ -750,7 +802,8 @@ async function createStreamAdapter(streamUrl, ctx, attempt) {
             error.permanent = true;
             throw error;
         }
-        url = await parsePlaylistFile(url, proxyIndex);
+        url = await parsePlaylistFile(url, proxyIndex, ctx.signal);
+        if (!ctx.isCurrent()) return null;
     }
     if (streamKind(url) === 'hls') {
         return createHlsAdapter(url, ctx, proxyIndex);
@@ -780,11 +833,14 @@ async function createItemAdapter(item, ctx, attempt) {
                 }
                 data = record.data;
             }
+            if (!ctx.isCurrent()) return null;
             const source = trackSource(data);
             return createAudioAdapter(source.url, ctx, source.release);
         }
-        default:
+        case 'hls': case 'stream': case 'm3u':
             return createStreamAdapter(item.url, ctx, attempt);
+        default:
+            throw new Error('Unsupported playlist item');
     }
 }
 
@@ -1025,10 +1081,11 @@ function createPlaybackEngine(hooks) {
     function sessionVolume(s) {
         const volume = hooks.getVolume();
         if (!s.fade) return volume;
-        return volume * Math.min(1, (Date.now() - s.fadeStart) / PLAYBACK.FADE_MS);
+        return volume * Math.max(0, Math.min(1, (Date.now() - s.fadeStart) / PLAYBACK.FADE_MS));
     }
 
     function disposeMedia(s) {
+        if (s.controller) s.controller.abort();
         if (s.media) {
             try {
                 s.media.destroy();
@@ -1123,7 +1180,9 @@ function createPlaybackEngine(hooks) {
         disposeMedia(s);
 
         const attempt = s.attempt;
+        s.controller = new AbortController();
         const ctx = {
+            signal: s.controller.signal,
             dead: false,
             isCurrent: () => !ctx.dead && !s.stopped && s.attempt === attempt,
             playing: () => { if (ctx.isCurrent()) onPlaying(s); },
@@ -1313,6 +1372,10 @@ function createPlaybackEngine(hooks) {
         s.factory = source.factory;
         const at = currentIndex == null ? -1 : s.order.indexOf(currentIndex);
         s.pos = at >= 0 ? at : Math.min(s.pos, n - 1);
+        if (at < 0) {
+            clearTimeout(s.retryTimer);
+            connect(s);
+        }
         notify();
     }
 

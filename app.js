@@ -60,7 +60,8 @@ const I18N = {
         weekdays: 'Будни',
         weekends: 'Выходные',
         delete: 'Удалить',
-        alarmHint: 'Будильник срабатывает, пока эта вкладка открыта. Экран не будет гаснуть, пока есть включённый будильник.',
+        alarmHint: 'Оставьте вкладку открытой. При включённом будильнике приложение просит браузер держать экран включённым.',
+        migrationPending: 'Не удалось перенести сохранённые станции. Освободите место и перезагрузите страницу.',
         unlockHint: 'Нажмите в любом месте страницы, чтобы будильник смог включить звук',
         timerHint: 'Пробел — старт или пауза, R — сброс',
         stopwatchHint: 'Пробел — старт или пауза, L — круг, R — сброс',
@@ -206,7 +207,8 @@ const I18N = {
         weekdays: 'Weekdays',
         weekends: 'Weekends',
         delete: 'Delete',
-        alarmHint: 'Alarms ring while this tab is open. The screen stays on while an alarm is enabled.',
+        alarmHint: 'Keep this tab open. While an alarm is enabled, the app asks the browser to keep the screen on.',
+        migrationPending: 'Saved stations could not be migrated. Check available storage and reload the page.',
         unlockHint: 'Click anywhere on the page so the alarm is allowed to play sound',
         timerHint: 'Space — start or pause, R — reset',
         stopwatchHint: 'Space — start or pause, L — lap, R — reset',
@@ -298,7 +300,7 @@ const I18N = {
     }
 };
 
-let lang = localStorage.getItem('language') === 'en' ? 'en' : 'ru';
+let lang = readPreference('language') === 'en' ? 'en' : 'ru';
 
 function plural(n, one, few, many) {
     const m10 = n % 10, m100 = n % 100;
@@ -357,9 +359,17 @@ function base64Utf8(text) {
     return btoa(binary);
 }
 
+function readPreference(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+
 function writeJSON(key, value) {
+    writePreference(key, JSON.stringify(value));
+}
+
+function writePreference(key, value) {
     try {
-        localStorage.setItem(key, JSON.stringify(value));
+        localStorage.setItem(key, value);
     } catch (e) {
         console.warn('⚠️ Could not save', key, e);
     }
@@ -400,10 +410,12 @@ const state = {
     dbReady: false
 };
 
-const armed = {};            // alarm id → timestamp of its next ring
+const armed = Object.create(null);            // alarm id → timestamp of its next ring
 let alarmTimeout = null;
 let timerSignalTimeout = null;
 let wakeLock = null;
+let wakeLockPending = false;
+let focusBeforeRing = null;
 
 function newAlarm(h, m, label) {
     return { id: newId('a'), h, m, days: [false, false, false, false, false, false, false], label: label || '', on: true, station: state.playerKey || 'classic', snooze: 5, fade: true, snoozeUntil: null };
@@ -421,6 +433,11 @@ function validStation(key) {
 // While old stations couldn't be converted (e.g. storage full), a choice of one of them is
 // kept as is: the conversion is retried on the next load and the station comes back
 let stationsMigrationFailed = false;
+function saveStationEdits(stations) {
+    if (stationsMigrationFailed) throw new Error(t('migrationPending'));
+    saveCustomStations(stations);
+}
+
 function keepStation(key) {
     return validStation(key) || (stationsMigrationFailed && typeof key === 'string' && key.startsWith('custom-'));
 }
@@ -431,9 +448,12 @@ function loadAlarms(keyMap) {
     const savedAlarms = saved && saved.v === 2 && Array.isArray(saved.alarms) ? saved.alarms.filter(a => a && typeof a === 'object') : [];
     if (savedAlarms.length) {
         // Damaged values fall back to defaults instead of breaking the page
+        const ids = new Set();
         state.alarms = savedAlarms.map(a => {
             const alarm = { ...newAlarm(7, 30), ...a };
-            alarm.id = typeof a.id === 'string' && a.id ? a.id : newId('a');
+            alarm.id = typeof a.id === 'string' && a.id && !ids.has(a.id) ? a.id : newId('a');
+            ids.add(alarm.id);
+            alarm.onceAt = Number.isFinite(a.onceAt) && a.onceAt > 0 ? a.onceAt : null;
             alarm.h = intIn(a.h, 0, 23, 7);
             alarm.m = intIn(a.m, 0, 59, 30);
             alarm.snooze = intIn(a.snooze, 1, 30, 5);
@@ -447,11 +467,11 @@ function loadAlarms(keyMap) {
         state.selectedAlarmId = saved.selectedAlarmId;
         state.volume = intIn(saved.volume, 0, 100, 50);
     } else {
-        if (saved && localStorage.getItem('alarmSettings_v1') == null) {
+        if (saved && readPreference('alarmSettings_v1') == null) {
             writeJSON('alarmSettings_v1', saved);
         }
         const old = saved || {};
-        let station = localStorage.getItem('selectedStation') || 'hermitage';
+        let station = readPreference('selectedStation') || 'hermitage';
         station = keyMap[station] || station;
         const hour = parseInt(old.hour, 10), minute = parseInt(old.minute, 10), snooze = parseInt(old.snooze, 10), volume = parseInt(old.volume, 10);
         const alarm = newAlarm(hour >= 0 && hour <= 23 ? hour : 7, minute >= 0 && minute <= 59 ? minute : 30);
@@ -465,6 +485,7 @@ function loadAlarms(keyMap) {
     }
 
     state.alarms.forEach(a => {
+        if (!validStation(a.station) && Object.hasOwn(keyMap, a.station)) a.station = keyMap[a.station];
         if (!keepStation(a.station)) a.station = 'classic';
     });
     if (!state.alarms.some(a => a.id === state.selectedAlarmId)) {
@@ -478,7 +499,7 @@ function selectedAlarm() {
 }
 
 function loadOtherState() {
-    const key = localStorage.getItem('playerStation');
+    const key = readPreference('playerStation');
     if (keepStation(key)) state.playerKey = key;
 
     // Saved values are checked one by one: a damaged entry falls back to its default
@@ -605,7 +626,7 @@ function togglePlayer(key) {
 
 function setPlayerKey(key) {
     state.playerKey = key;
-    localStorage.setItem('playerStation', key);
+    writePreference('playerStation', key);
 }
 
 function statusText(s) {
@@ -635,15 +656,18 @@ function nextRing(alarm, from = Date.now()) {
 
 function arm(alarm) {
     if (!alarm.on) {
+        alarm.onceAt = null;
         armed[alarm.id] = null;
         return;
     }
-    const snooze = alarm.snoozeUntil;
-    armed[alarm.id] = snooze && snooze > Date.now() - MAX_LATE_MS ? snooze : nextRing(alarm);
+    if (alarm.days.some(Boolean)) alarm.onceAt = null;
+    else if (!alarm.onceAt) alarm.onceAt = nextRing(alarm);
+    armed[alarm.id] = alarm.snoozeUntil || alarm.onceAt || nextRing(alarm);
 }
 
 function armAll() {
     state.alarms.forEach(arm);
+    saveAlarms();
     scheduleAlarmTimeout();
     updateWakeLock();
     prewarmYouTube();
@@ -664,8 +688,7 @@ function prewarmYouTube() {
     if (keys.some(stationUsesYouTube)) loadYouTubeAPI();
 }
 
-// Besides the 1-second check, a one-shot timeout fires exactly at the earliest ring:
-// background tabs throttle repeating timers, but a single timeout still runs on time.
+// Also request a callback at the earliest deadline. Either timer may be delayed in the background.
 function scheduleAlarmTimeout() {
     clearTimeout(alarmTimeout);
     const times = Object.values(armed).filter(Boolean);
@@ -682,34 +705,46 @@ function checkAlarms() {
         .sort((a, b) => armed[a.id] - armed[b.id]);
     if (!due.length) return;
 
-    const first = due[0];
-    const at = armed[first.id];
-    if (now - at > MAX_LATE_MS) {
-        // Missed long ago (the computer was asleep) — don't ring hours late
-        first.snoozeUntil = null;
-        arm(first);
-        saveAlarms();
-        scheduleAlarmTimeout();
-        checkAlarms();
-        return;
-    }
-    // Alarms due within the same minute ring once
-    due.slice(1).forEach(a => {
-        if (Math.abs(armed[a.id] - at) < 60000) {
-            a.snoozeUntil = null;
-            if (!a.days.some(Boolean)) a.on = false;
-            arm(a);
+    // Recover a recent weekly occurrence even if an older occurrence was missed first.
+    for (const alarm of due) {
+        if (now - armed[alarm.id] <= MAX_LATE_MS) continue;
+        alarm.snoozeUntil = null;
+        if (alarm.days.some(Boolean)) {
+            armed[alarm.id] = nextRing(alarm, now - MAX_LATE_MS - 1);
+        } else {
+            alarm.on = false;
+            arm(alarm);
         }
-    });
-    ring(first);
+    }
+    const ready = due.filter(a => a.on && armed[a.id] <= now)
+        .sort((a, b) => armed[a.id] - armed[b.id]);
+    const first = ready[0];
+    if (first) {
+        const minute = Math.floor(armed[first.id] / 60000);
+        for (const alarm of ready) {
+            if (Math.floor(armed[alarm.id] / 60000) !== minute) break;
+            alarm.snoozeUntil = null;
+            if (!alarm.days.some(Boolean)) alarm.on = false;
+            arm(alarm);
+        }
+    }
+    saveAlarms();
+    scheduleAlarmTimeout();
+    if (first) ring(first);
+    else {
+        updateWakeLock();
+        renderAlarms();
+    }
 }
 
 function ring(alarm) {
     state.ringing = alarm.id;
-    armed[alarm.id] = null;
+    focusBeforeRing = document.activeElement;
     state.popup = null;
     document.body.classList.add('ringing');
     $('ring').hidden = false;
+    app.inert = true;
+    $('ringStop').focus();
     renderRing();
     requestWakeLock();
     engine.play(alarm.station, { purpose: 'alarm', fade: alarm.fade });
@@ -721,43 +756,60 @@ function finishRing(snooze) {
     state.ringing = null;
     engine.stop();
     $('ring').hidden = true;
+    app.inert = false;
     document.body.classList.remove('ringing');
     document.title = t('documentTitle');
     if (alarm) {
         if (snooze) {
+            alarm.on = true;
             alarm.snoozeUntil = Date.now() + alarm.snooze * 60000;
         } else {
             alarm.snoozeUntil = null;
             if (!alarm.days.some(Boolean)) alarm.on = false; // one-time alarm
         }
     }
-    saveAlarms();
-    // Only the alarm that rang is re-armed: another one that came due meanwhile must still ring
     if (alarm) arm(alarm);
+    saveAlarms();
     scheduleAlarmTimeout();
     updateWakeLock();
     renderAlarms();
+    renderTimer();
+    if (focusBeforeRing?.isConnected) focusBeforeRing.focus();
+    focusBeforeRing = null;
     checkAlarms();
 }
 
+function needsWakeLock() {
+    return document.visibilityState === 'visible' && (state.ringing || state.alarms.some(a => a.on));
+}
+
 async function requestWakeLock() {
-    if (!('wakeLock' in navigator) || wakeLock || document.visibilityState !== 'visible') return;
+    if (!navigator.wakeLock || wakeLock || wakeLockPending || !needsWakeLock()) return;
+    wakeLockPending = true;
     try {
-        wakeLock = await navigator.wakeLock.request('screen');
-        wakeLock.addEventListener('release', () => {
-            wakeLock = null;
+        const lock = await navigator.wakeLock.request('screen');
+        if (!needsWakeLock()) {
+            lock.release().catch(() => {});
+            return;
+        }
+        wakeLock = lock;
+        lock.addEventListener('release', () => {
+            if (wakeLock === lock) wakeLock = null;
         });
     } catch (e) {
         console.warn('⚠️ Wake Lock unavailable:', e.message);
+    } finally {
+        wakeLockPending = false;
     }
 }
 
 function updateWakeLock() {
-    if (state.alarms.some(a => a.on) || state.ringing) {
+    if (needsWakeLock()) {
         requestWakeLock();
     } else if (wakeLock) {
-        wakeLock.release().catch(() => {});
+        const lock = wakeLock;
         wakeLock = null;
+        lock.release().catch(() => {});
     }
 }
 
@@ -773,8 +825,8 @@ function hasUserActivation() {
 
 function unlockAudio() {
     if (audioUnlocked) return;
-    audioUnlocked = true;
-    engine.unlock();
+    const ctx = engine.unlock();
+    audioUnlocked = ctx ? ctx.state === 'running' : !!navigator.userActivation?.hasBeenActive;
     renderUnlockHint();
 }
 
@@ -786,8 +838,8 @@ function renderUnlockHint() {
 const sky = $('sky');
 
 function dayOfYear(date) {
-    const start = new Date(date.getFullYear(), 0, 0);
-    return Math.min(365, Math.floor((date - start) / 864e5));
+    const year = date.getFullYear();
+    return (Date.UTC(year, date.getMonth(), date.getDate()) - Date.UTC(year, 0, 0)) / 864e5;
 }
 
 // Colour of the day — the formula from pal() in the design prototype (oklch → sRGB)
@@ -868,7 +920,7 @@ function demoLoop(ts) {
         d.hour += dt * d.speed / 3600;
         if (d.hour >= 24) {
             d.hour -= 24;
-            d.doy = (d.doy + (d.speed >= 3600 ? 8 : 0)) % 365 + 1;
+            d.doy = (d.doy + (d.speed >= 3600 ? 8 : 0)) % daysInDemoYear() + 1;
         }
         updateSky();
         renderClock();
@@ -893,6 +945,10 @@ function toggleDemo() {
     renderDemo();
 }
 
+function daysInDemoYear() {
+    return dayOfYear(new Date(new Date().getFullYear(), 11, 31));
+}
+
 function renderDemo() {
     const d = state.demo;
     $('demoBtn').classList.toggle('on', d.on);
@@ -909,6 +965,7 @@ function renderDemo() {
     $('demoCollapse').setAttribute('aria-expanded', String(!d.collapsed));
     const date = new Date(new Date().getFullYear(), 0, d.doy);
     setText('demoText', date.toLocaleDateString(t('locale'), { day: 'numeric', month: 'long' }) + ' · ' + pad(Math.floor(d.hour)) + ':' + pad(Math.floor((d.hour % 1) * 60)));
+    $('demoDoy').max = daysInDemoYear();
     if (document.activeElement !== $('demoDoy')) $('demoDoy').value = d.doy;
     if (document.activeElement !== $('demoHour')) $('demoHour').value = d.hour;
     $('demoSpeeds').querySelectorAll('button').forEach(b => b.classList.toggle('on', +b.dataset.speed === d.speed));
@@ -952,13 +1009,17 @@ function updateAlarm(fn) {
     const before = JSON.stringify([alarm.h, alarm.m, alarm.days, alarm.on]);
     fn(alarm);
     // A new time, days or on/off cancel a pending snooze; other settings keep it
-    if (JSON.stringify([alarm.h, alarm.m, alarm.days, alarm.on]) !== before) alarm.snoozeUntil = null;
-    arm(alarm);
+    if (JSON.stringify([alarm.h, alarm.m, alarm.days, alarm.on]) !== before) {
+        alarm.snoozeUntil = null;
+        alarm.onceAt = null;
+        arm(alarm);
+    }
     scheduleAlarmTimeout();
     updateWakeLock();
     prewarmYouTube();
     saveAlarms();
     renderAlarms();
+    if (state.tab === 'stations') renderStations();
 }
 
 function addAlarm(hours, minutes, label) {
@@ -1140,7 +1201,7 @@ function renderSmallPlayer(prefix, key, idleText, popupId, onPick) {
     setText(prefix + 'PlayState', on ? t('nowPlaying') : idleText);
     setText(prefix + 'PlayName', stationEntry(key).name);
     const custom = findCustomStation(key);
-    const tracks = on && (prefix === 'sw' || prefix === 'mu') && custom && custom.items.length > 1;
+    const tracks = on && custom && custom.items.length > 1;
     $(prefix + 'Player').querySelectorAll('.skip').forEach(b => {
         const next = +b.dataset.d > 0;
         b.title = tracks ? t(next ? 'nextTrack' : 'prevTrack') : t(next ? 'nextStation' : 'prevStation');
@@ -1262,7 +1323,7 @@ function startTimerLoop() {
     clearTimeout(timerEndTimeout);
     if (!state.timer.running) return;
     timerInterval = setInterval(timerTick, 200);
-    // Background tabs throttle repeating timers to once a minute; a single timeout still fires on time
+    // Recheck the absolute deadline when the timeout or interval gets CPU time.
     timerEndTimeout = setTimeout(timerTick, Math.min(Math.max(0, state.timer.end - Date.now()) + 20, 2147483000));
 }
 
@@ -1276,7 +1337,12 @@ function toggleTimer() {
     const tm = state.timer;
     stopTimerSignal();
     if (tm.running) {
-        Object.assign(tm, { running: false, remain: Math.max(0, tm.end - Date.now()) });
+        const remain = timerRemaining();
+        if (!remain) {
+            timerTick();
+            return;
+        }
+        Object.assign(tm, { running: false, remain });
     } else {
         const remain = tm.remain > 0 ? tm.remain : timerSetMs();
         if (!remain) return;
@@ -1326,6 +1392,7 @@ function adjustTimer(field, delta) {
     if (field === 'm') tm.m = (tm.m + delta + 60) % 60;
     if (field === 's') tm.s = (tm.s + delta + 60) % 60;
     tm.done = false;
+    tm.total = 0;
     saveTimer();
     renderTimer();
 }
@@ -1365,7 +1432,7 @@ function renderTimer() {
         b.textContent = t('minShort', { n });
         b.classList.toggle('on', editable && !tm.h && tm.m === n && !tm.s);
     });
-    if (state.tab === 'timer') {
+    if (state.tab === 'timer' && !state.ringing) {
         document.title = tm.running ? `⏲ ${$('tmH').textContent}:${$('tmM').textContent}:${$('tmS').textContent}`
             : tm.done ? `⏲ ${t('timeUp')}` : t('documentTitle');
     }
@@ -1471,7 +1538,7 @@ function renderBigPlayer() {
     const key = currentPlayerKey();
     const entry = stationEntry(key);
     const custom = findCustomStation(key);
-    const isPlaylist = !!(custom && custom.items.length > 1);
+    const isPlaylist = !!(s.playing && custom && custom.items.length > 1);
     setText('bpState', s.playing ? (statusText(s) || t('nowPlaying')) : (s.error ? t('playFailed') : t('stopped')));
     setText('bpName', entry.name);
     if (isPlaylist && s.playing && s.key === key) {
@@ -1543,6 +1610,7 @@ function renderStations() {
             h('button', { class: 'row-x', text: '×', title: t('delete'), 'aria-label': t('delete'), onclick: () => deleteStation(station.id) })));
     });
 
+    if (state.editId && !stations.some(s => s.id === state.editId)) state.editId = null;
     $('stListMode').hidden = !!state.editId;
     $('stEditor').hidden = !state.editId;
     if (state.editId) renderEditor();
@@ -1554,13 +1622,13 @@ async function deleteStation(id) {
     const station = stations.find(s => s.id === id);
     if (!station || !confirm(t('confirmDelete', { name: station.name }))) return;
     const key = 'custom-' + id;
-    if (playingKey() === key) engine.stop();
-    for (const item of station.items) {
-        if (item.k === 'file' && item.fileId != null) {
-            await deleteFileFromDB(item.fileId).catch(() => {});
-        }
+    try {
+        saveStationEdits(stations.filter(s => s.id !== id));
+    } catch (error) {
+        alert(t('saveError', { error: error.message }));
+        return;
     }
-    saveCustomStations(stations.filter(s => s.id !== id));
+    if (playingKey() === key) engine.stop();
     state.alarms.forEach(a => { if (a.station === key) a.station = 'classic'; });
     if (state.timer.station === key) state.timer.station = 'classic';
     if (state.playerKey === key) setPlayerKey('hermitage');
@@ -1569,6 +1637,7 @@ async function deleteStation(id) {
     saveTimer();
     renderStations();
     renderPlayers();
+    await deleteStoredFiles(station.items);
 }
 
 // ----- the "new station" form -----
@@ -1614,8 +1683,10 @@ async function readPickedFiles(input) {
         }
         if (/\.(m3u8?|pls)$/i.test(file.name)) {
             const text = await file.text();
-            const url = 'data:audio/x-mpegurl;base64,' + base64Utf8(text);
-            items.push({ k: 'm3u', url, name: file.name });
+            const hls = /^#EXT-X-/m.test(text);
+            const mime = hls ? 'application/vnd.apple.mpegurl' : 'audio/x-mpegurl';
+            const url = 'data:' + mime + ';base64,' + base64Utf8(text);
+            items.push({ k: hls ? 'hls' : 'm3u', url, name: file.name });
         } else {
             items.push({ k: 'file', file, name: file.name, size: file.size });
         }
@@ -1624,20 +1695,37 @@ async function readPickedFiles(input) {
     return items;
 }
 
-// Stores pending files in IndexedDB and returns storable items
-async function persistItems(stationId, items, startIndex) {
-    const result = [];
-    for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.k === 'file' && item.file) {
-            if (!state.dbReady) throw new Error(t('dbError'));
-            const fileId = await saveFileToDB(stationId, startIndex + i, item.file.name, item.file);
-            result.push({ k: 'file', fileId, name: item.file.name, size: item.file.size });
-        } else {
-            result.push(item);
+async function deleteStoredFiles(items) {
+    for (const item of items) {
+        if (item.k === 'file' && item.fileId != null) {
+            await deleteFileFromDB(item.fileId).catch(error => console.warn('Could not remove audio file:', error));
         }
     }
-    return result;
+}
+
+// Commit the station metadata after all audio transactions finish. Undo new blobs on failure.
+async function persistItems(stationId, items, startIndex, commit) {
+    const result = [];
+    const created = [];
+    try {
+        for (const item of items) {
+            if (item.k === 'file' && item.file) {
+                if (!state.dbReady) throw new Error(t('dbError'));
+                const fileId = await saveFileToDB(stationId, startIndex + result.length, item.file.name, item.file);
+                const stored = { k: 'file', fileId, name: item.file.name, size: item.file.size };
+                created.push(stored);
+                result.push(stored);
+            } else {
+                result.push(item);
+            }
+        }
+        if (commit(result) !== false) return true;
+    } catch (error) {
+        await deleteStoredFiles(created);
+        throw error;
+    }
+    await deleteStoredFiles(created);
+    return false;
 }
 
 async function saveNewStation() {
@@ -1647,14 +1735,15 @@ async function saveNewStation() {
     const button = $('fSave');
     button.disabled = true;
     try {
-        const items = await persistItems(id, state.draft, 0);
-        const stations = loadCustomStations();
-        stations.push({ id, name, items, shuffle: false, loop: true });
-        saveCustomStations(stations);
-        state.draft = [];
-        $('fName').value = '';
-        $('fLink').value = '';
-        previewPlay('custom-' + id);
+        const draft = state.draft.slice();
+        await persistItems(id, draft, 0, items => {
+            const stations = loadCustomStations();
+            stations.push({ id, name, items, shuffle: false, loop: true });
+            saveStationEdits(stations);
+        });
+        state.draft = state.draft.filter(item => !draft.includes(item));
+        if ($('fName').value.trim() === name) $('fName').value = '';
+        if (!state.ringing) previewPlay('custom-' + id);
         renderStations();
     } catch (error) {
         alert(t('saveError', { error: error.message }));
@@ -1671,15 +1760,21 @@ function editedStation() {
 function updateEdited(fn) {
     const stations = loadCustomStations();
     const station = stations.find(s => s.id === state.editId);
-    if (!station) return;
+    if (!station) return false;
     const st = engine.getState();
     const playingThis = st.playing && st.key === 'custom-' + station.id;
     const current = playingThis ? station.items[st.itemIndex] : null;
     fn(station);
-    saveCustomStations(stations);
+    try {
+        saveStationEdits(stations);
+    } catch (error) {
+        alert(t('saveError', { error: error.message }));
+        return false;
+    }
     if (playingThis) engine.refresh(current ? station.items.indexOf(current) : -1);
     renderStations();
     renderPlayers();
+    return true;
 }
 
 function openEditor(id) {
@@ -1737,16 +1832,27 @@ function removeItem(i) {
     const station = editedStation();
     if (!station || station.items.length <= 1) return;
     const item = station.items[i];
-    if (item.k === 'file' && item.fileId != null) deleteFileFromDB(item.fileId).catch(() => {});
-    updateEdited(st => { st.items.splice(i, 1); });
+    if (updateEdited(st => { st.items.splice(i, 1); })) deleteStoredFiles([item]);
 }
 
-async function addItemsToEdited(items) {
-    const station = editedStation();
+async function addItemsToEdited(items, id = state.editId) {
+    const station = loadCustomStations().find(s => s.id === id);
     if (!station || !items.length) return;
     try {
-        const stored = await persistItems(station.id, items, station.items.length);
-        updateEdited(st => { st.items.push(...stored); });
+        const saved = await persistItems(id, items, station.items.length, stored => {
+            const stations = loadCustomStations();
+            const target = stations.find(s => s.id === id);
+            if (!target) return false;
+            target.items.push(...stored);
+            saveStationEdits(stations);
+            return true;
+        });
+        if (saved) {
+            const playback = engine.getState();
+            if (playback.key === 'custom-' + id) engine.refresh(playback.itemIndex);
+            renderStations();
+            renderPlayers();
+        }
     } catch (error) {
         alert(t('saveError', { error: error.message }));
     }
@@ -1944,13 +2050,13 @@ if (isTouch) {
 
 // ========= EVENTS =========
 function bindEvents() {
-    document.addEventListener('pointerdown', unlockAudio, true);
+    document.addEventListener('click', unlockAudio, true);
     document.addEventListener('keydown', unlockAudio, true);
     window.addEventListener('hashchange', () => setTab(location.hash.slice(1)));
 
     document.querySelectorAll('.lang button').forEach(b => b.addEventListener('click', () => {
         lang = b.dataset.lang;
-        localStorage.setItem('language', lang);
+        writePreference('language', lang);
         applyLanguage();
     }));
 
@@ -1984,7 +2090,9 @@ function bindEvents() {
         const alarm = selectedAlarm();
         alarm.label = value === t('alarmDefault') ? '' : value;
         saveAlarms();
-        document.querySelectorAll('.chip-label[data-id="' + alarm.id + '"]').forEach(n => { n.textContent = alarm.label || t('alarmDefault'); });
+        document.querySelectorAll('.chip-label').forEach(n => {
+            if (n.dataset.id === alarm.id) n.textContent = alarm.label || t('alarmDefault');
+        });
         fitLabel();
     });
     label.addEventListener('blur', () => {
@@ -2111,7 +2219,10 @@ function bindEvents() {
     const addEditorLinks = () => addItemsToEdited(addDraftLinks('edLink'));
     $('edAddLink').addEventListener('click', addEditorLinks);
     $('edLink').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addEditorLinks(); } });
-    $('edFiles').addEventListener('change', async e => addItemsToEdited(await readPickedFiles(e.target)));
+    $('edFiles').addEventListener('change', async e => {
+        const id = state.editId;
+        await addItemsToEdited(await readPickedFiles(e.target), id);
+    });
     onActivate($('edShuffle'), () => updateEdited(st => { st.shuffle = !st.shuffle; }));
     onActivate($('edLoop'), () => updateEdited(st => { st.loop = st.loop === false; }));
     onActivate($('edSetAlarm'), () => updateAlarm(a => { a.station = 'custom-' + state.editId; }));
@@ -2146,8 +2257,8 @@ function bindEvents() {
         try { localStorage.setItem('demoCollapsed', state.demo.collapsed ? '1' : '0'); } catch (e) {}
         renderDemo();
     });
-    $('demoPrev').addEventListener('click', () => { state.demo.doy = (state.demo.doy + 363) % 365 + 1; updateSky(); renderClock(); renderDemo(); });
-    $('demoNext').addEventListener('click', () => { state.demo.doy = state.demo.doy % 365 + 1; updateSky(); renderClock(); renderDemo(); });
+    $('demoPrev').addEventListener('click', () => { state.demo.doy = (state.demo.doy + daysInDemoYear() - 2) % daysInDemoYear() + 1; updateSky(); renderClock(); renderDemo(); });
+    $('demoNext').addEventListener('click', () => { state.demo.doy = state.demo.doy % daysInDemoYear() + 1; updateSky(); renderClock(); renderDemo(); });
     $('demoDoy').addEventListener('input', e => { state.demo.doy = +e.target.value; updateSky(); renderClock(); renderDemo(); });
     $('demoHour').addEventListener('input', e => { state.demo.hour = +e.target.value; updateSky(); renderClock(); renderDemo(); });
     const speeds = $('demoSpeeds');
@@ -2171,6 +2282,7 @@ function bindEvents() {
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
             checkAlarms();
+            if (state.timer.running) timerTick();
             updateWakeLock();
             startSwLoop();
         }
@@ -2217,7 +2329,7 @@ async function init() {
     if (params.has('h') && params.has('m')) {
         const hh = parseInt(params.get('h'), 10), mm = parseInt(params.get('m'), 10);
         if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-            Object.assign(selectedAlarm(), { h: hh, m: mm });
+            Object.assign(selectedAlarm(), { h: hh, m: mm, onceAt: null, snoozeUntil: null });
             saveAlarms();
         }
         history.replaceState(null, '', location.pathname + location.hash);
