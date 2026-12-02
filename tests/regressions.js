@@ -87,6 +87,53 @@
             } finally { if (state.ringing) finishRing(false); }
             check(!state.ringing && !first.on && !second.on, 'duplicate alarm');
         });
+        await test('A suspended classic alarm uses one loop and releases it on stop or snooze', async () => {
+            const ctx = engine.unlock();
+            await ctx.suspend();
+            const oscillate = ctx.createOscillator;
+            const source = ctx.createBufferSource;
+            const interval = window.setInterval;
+            const sources = [];
+            const repeats = [];
+            let oscillators = 0;
+            try {
+                ctx.createOscillator = function () { oscillators++; return oscillate.call(this); };
+                ctx.createBufferSource = function () {
+                    const node = source.call(this);
+                    const record = { node, stopped: 0, disconnected: 0 };
+                    sources.push(record);
+                    for (const [method, key] of [['stop', 'stopped'], ['disconnect', 'disconnected']]) {
+                        const original = node[method];
+                        node[method] = function (...args) { record[key]++; return original.apply(this, args); };
+                    }
+                    return node;
+                };
+                window.setInterval = (fn, delay, ...args) => {
+                    if (delay === 3000) repeats.push(fn);
+                    return interval(fn, delay, ...args);
+                };
+                const alarm = newAlarm(7, 0);
+                useAlarm(alarm);
+                armed[alarm.id] = Date.now() - 10;
+                checkAlarms();
+                await ctx.suspend();
+                for (let i = 0; i < 600; i++) repeats.forEach(tick => tick());
+                check(oscillators === 0 && sources.length === 1 && sources[0].node.loop, 'queued extra notes');
+                const buffer = sources[0].node.buffer;
+                check(buffer.duration === 3 && buffer.getChannelData(0).some(sample => Math.abs(sample) > 0.05), 'empty chord');
+                $('ringSnooze').click();
+                armed[alarm.id] = Date.now() - 10;
+                checkAlarms();
+                check(sources.length === 2 && sources[1].node.buffer === buffer, 'chord buffer reallocated');
+                $('ringStop').click();
+                check(sources.every(r => r.stopped === 1 && r.disconnected === 1), 'source left connected');
+            } finally {
+                if (state.ringing) finishRing(false);
+                window.setInterval = interval;
+                ctx.createBufferSource = source;
+                ctx.createOscillator = oscillate;
+            }
+        });
         await test('A missing local track activates the backup signal for an alarm', async () => {
             saveCustomStations([{ id: 'missing', name: 'Missing', items: [{ k: 'file', fileId: 987654 }] }]);
             try {
@@ -96,6 +143,44 @@
                 }
                 check(engine.getState().fallback, 'no backup signal');
             } finally { engine.stop(); }
+        });
+        await test('Radio recovery releases the backup loop while the alarm stays on', async () => {
+            const ctx = engine.unlock();
+            const makeSource = ctx.createBufferSource;
+            const makeItem = createItemAdapter;
+            const later = window.setTimeout;
+            let reconnect, attempts = 0, stops = 0, disconnects = 0;
+            try {
+                ctx.createBufferSource = function () {
+                    const node = makeSource.call(this);
+                    const stop = node.stop, disconnect = node.disconnect;
+                    node.stop = function () { stops++; return stop.call(this); };
+                    node.disconnect = function () { disconnects++; return disconnect.call(this); };
+                    return node;
+                };
+                window.setTimeout = (fn, delay, ...args) => {
+                    if (delay === PLAYBACK.BACKGROUND_RETRY_MS * 3) reconnect = fn;
+                    return later(fn, delay, ...args);
+                };
+                createItemAdapter = async (item, playback) => {
+                    if (++attempts === 1) throw Object.assign(new Error('offline'), { permanent: true });
+                    playback.playing();
+                    return { destroy() {}, getTime: () => 1, setVolume() {} };
+                };
+                saveCustomStations([{ id: 'recovery', name: 'Radio', items: [{ k: 'stream', url: 'https://radio.example/live' }] }]);
+                engine.play('custom-recovery', { purpose: 'alarm' });
+                await new Promise(resolve => later(resolve, 0));
+                check(engine.getState().fallback && reconnect, 'backup did not start');
+                reconnect();
+                await new Promise(resolve => later(resolve, 0));
+                check(engine.getState().playing && !engine.getState().fallback, 'radio did not resume');
+                check(stops === 1 && disconnects === 1, 'backup loop still active');
+            } finally {
+                engine.stop();
+                window.setTimeout = later;
+                createItemAdapter = makeItem;
+                ctx.createBufferSource = makeSource;
+            }
         });
         await test('Disabling an alarm while a wake lock request is pending releases the lock', async () => {
             const alarm = newAlarm(8, 0);
