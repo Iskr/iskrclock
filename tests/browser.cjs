@@ -25,11 +25,14 @@ async function main() {
         const page = html
             .replace(/<link[^>]+(?:https:\/\/|manifest.webmanifest|icons\/)[^>]*>/g, '')
             .replace(/<script src="https:[^"]+" defer><\/script>/g, '')
+            .replace('</body>', '<script src="startup.js"></script></body>')
             .replace('</head>', '<script src="regressions.js" defer></script></head>');
         for (const file of ['app.js', 'media.js', 'iskr-sky.js', 'app.css']) {
             await fs.copyFile(path.join(root, file), path.join(scratch, file));
         }
-        await fs.copyFile(path.join(__dirname, 'regressions.js'), path.join(scratch, 'regressions.js'));
+        for (const test of ['startup.js', 'regressions.js']) {
+            await fs.copyFile(path.join(__dirname, test), path.join(scratch, test));
+        }
         const entry = path.join(scratch, 'index.html');
         await fs.writeFile(entry, page);
         const browser = spawn(process.env.CHROME_BIN || 'chromium', [

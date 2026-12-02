@@ -378,7 +378,15 @@ function snowman(c, P, x, y, S) {
 // ---------- element ----------
 class IskrSky extends HTMLElement {
   static get observedAttributes() { return ['doy', 'hour', 'still', 'year']; }
-  constructor() { super(); this._year = new Date().getFullYear(); this._doy = 1; this._hour = 12; this._still = false; this._need = true; }
+  constructor() {
+    super();
+    const now = new Date();
+    this._year = now.getFullYear();
+    this._doy = (Date.UTC(this._year, now.getMonth(), now.getDate()) - Date.UTC(this._year, 0, 0)) / 864e5;
+    this._hour = now.getHours() + now.getMinutes() / 60 + now.getSeconds() / 3600;
+    this._still = false;
+    this._need = true;
+  }
   set doy(v) { v = +v; if (v && v !== this._doy) { this._doy = v; this._need = true; } } get doy() { return this._doy; }
   set hour(v) { v = +v; if (!isNaN(v) && v !== this._hour) { this._hour = v; if (Math.abs(v - (this._ch ?? -9)) > 0.008) this._need = true; this._drawOnce = true; } } get hour() { return this._hour; }
   set still(v) { const was = this._still; this._still = !(v == null || v === false || v === 'false' || v === '0' || v === 0); if (was !== this._still) this._drawOnce = true; }

@@ -406,8 +406,7 @@ const state = {
     chipsOpen: false,
     editId: null,            // custom station open in the editor
     draft: [],               // items of the "new station" form (files stay in memory until saved)
-    demo: { on: false, paused: false, speed: 1, doy: 1, hour: 12, collapsed: false },
-    dbReady: false
+    demo: { on: false, paused: false, speed: 1, doy: 1, hour: 12, collapsed: false }
 };
 
 const armed = Object.create(null);            // alarm id → timestamp of its next ring
@@ -1732,7 +1731,7 @@ async function persistItems(stationId, items, startIndex, commit) {
     try {
         for (const item of items) {
             if (item.k === 'file' && item.file) {
-                if (!state.dbReady) throw new Error(t('dbError'));
+                if (!(await audioDatabaseReady)) throw new Error(t('dbError'));
                 const fileId = await saveFileToDB(stationId, startIndex + result.length, item.file.name, item.file);
                 const stored = { k: 'file', fileId, name: item.file.name, size: item.file.size };
                 created.push(stored);
@@ -2329,16 +2328,9 @@ function bindEvents() {
 
 // ========= INIT =========
 async function init() {
-    try {
-        await initDB();
-        state.dbReady = true;
-    } catch (e) {
-        console.error('❌ IndexedDB:', e);
-    }
-
     let keyMap = {};
     try {
-        keyMap = await migrateCustomStations(state.dbReady);
+        keyMap = await migrateCustomStations(audioDatabaseReady);
     } catch (e) {
         stationsMigrationFailed = true;
         console.error('❌ Station migration failed, will retry on the next load:', e);
@@ -2363,6 +2355,8 @@ async function init() {
     updateSky();
     applyLanguage();
     setTab(location.hash.slice(1) || 'alarms');
+    app.hidden = false;
+    fitLabel();
     startTimerLoop();
 
     setInterval(() => {

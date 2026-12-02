@@ -108,7 +108,14 @@ function dbStore(mode) {
     return db.transaction([STORE_NAME], mode).objectStore(STORE_NAME);
 }
 
-function dbRequest(makeRequest) {
+// The interface uses localStorage. Only local audio operations wait for IndexedDB.
+const audioDatabaseReady = initDB().then(() => true, error => {
+    console.warn('IndexedDB unavailable:', error);
+    return false;
+});
+
+async function dbRequest(makeRequest) {
+    await audioDatabaseReady;
     return new Promise((resolve, reject) => {
         let request;
         try {
@@ -316,7 +323,7 @@ function newId(prefix) {
     return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 }
 
-async function migrateOldStation(old, index, dbReady, created) {
+async function migrateOldStation(old, index, databaseReady, created) {
     const station = {
         id: old.id || 'legacy' + index,
         name: old.name || 'Station ' + (index + 1),
@@ -326,6 +333,7 @@ async function migrateOldStation(old, index, dbReady, created) {
     };
 
     if (old.type === 'local') {
+        const dbReady = await databaseReady;
         if (Array.isArray(old.files)) {
             // The earliest format kept base64 files in localStorage — move them to IndexedDB
             try {
@@ -367,7 +375,7 @@ async function migrateOldStation(old, index, dbReady, created) {
 // unavailable or failing) keeps its original data in `legacy` and is finished on a later
 // load — nothing is dropped. Returns a map old selection value → new key, so the alarm
 // keeps its station ("custom-3" by index or "custom-<id>").
-async function migrateCustomStations(dbReady) {
+async function migrateCustomStations(databaseReady) {
     const keyMap = {};
     const raw = localStorage.getItem(STATIONS_KEY);
     const list = readJSON(STATIONS_KEY, []);
@@ -394,7 +402,7 @@ async function migrateCustomStations(dbReady) {
         if (!Array.isArray(entry.items) || entry.legacy) {
             const old = entry.legacy || entry;
             try {
-                const converted = await migrateOldStation(old, i, dbReady, created);
+                const converted = await migrateOldStation(old, i, databaseReady, created);
                 // Items the user added while the station was waiting for its files stay too
                 station = { ...converted, ...(entry.legacy ? { name: entry.name, shuffle: entry.shuffle, loop: entry.loop } : {}), items: [...converted.items, ...(entry.legacy ? entry.items : [])] };
             } catch (error) {

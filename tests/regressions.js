@@ -15,6 +15,13 @@
         armAll();
     }
     try {
+        const startup = await window.startupReport;
+        await test('The initial HTML hides uninitialised controls and the first landscape uses local time', () => {
+            check(startup.beforeScripts && startup.correctScene, 'incorrect first frame');
+        });
+        await test('Saved alarm, language and deep link appear while IndexedDB is still pending', () => {
+            check(startup.restored, 'interface waited for local audio');
+        });
         while (!state.alarms.length) await new Promise(resolve => setTimeout(resolve, 20));
         await test('All five tabs render and the stopwatch records a lap', () => {
             for (const tab of TABS) {
@@ -238,6 +245,27 @@
                 });
             } catch (e) { rejected = true; }
             check(rejected, 'write resolved before transaction completed');
+        });
+        await test('Legacy audio migration waits for storage and preserves the original track', async () => {
+            const previous = localStorage.getItem(STATIONS_KEY);
+            const audio = 'data:audio/wav;base64,AQID';
+            const old = [{ id: 'boot-legacy', type: 'local', name: 'Old station', files: [{ name: 'old.wav', data: audio }] }];
+            let fileId;
+            try {
+                writeJSON(STATIONS_KEY, old);
+                let ready;
+                const migration = migrateCustomStations(new Promise(resolve => { ready = resolve; }));
+                await Promise.resolve();
+                check(readJSON(STATIONS_KEY, [])[0].type === 'local', 'premature migration');
+                ready(true);
+                await migration;
+                fileId = findCustomStation('custom-boot-legacy').items[0].fileId;
+                check((await getFileFromDB(fileId)).data === audio, 'audio lost');
+            } finally {
+                if (fileId != null) await deleteFileFromDB(fileId);
+                if (previous == null) localStorage.removeItem(STATIONS_KEY);
+                else localStorage.setItem(STATIONS_KEY, previous);
+            }
         });
         const file = new File(['test audio'], 'test.mp3');
         const item = { k: 'file', file };
