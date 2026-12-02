@@ -12,7 +12,17 @@ async function main() {
     const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'iskrclock-test-'));
     try {
         // Use the real page in a disposable origin and keep the run independent of external CDNs.
-        const page = (await fs.readFile(path.join(root, 'index.html'), 'utf8'))
+        const html = await fs.readFile(path.join(root, 'index.html'), 'utf8');
+        const readme = await fs.readFile(path.join(root, 'README.md'), 'utf8');
+        const changelog = await fs.readFile(path.join(root, 'CHANGELOG.md'), 'utf8');
+        const version = /^## v([\d.]+) - /m.exec(changelog)?.[1];
+        assert.ok(version, 'Missing release heading');
+        assert.equal(readme.split(/\r?\n/, 1)[0], '# IskrCLOCK v' + version);
+        const logos = [...html.matchAll(/class="logo-version">([^<]+)</g)];
+        assert.ok(logos.length >= 2 && logos.every(m => m[1] === 'v' + version), 'Inconsistent interface version');
+        const assets = [...html.matchAll(/(?:href|src)="([^":]+\.(?:css|js))([^"]*)"/g)];
+        assert.ok(assets.length && assets.every(m => m[2] === '?v=' + version), 'Inconsistent asset version');
+        const page = html
             .replace(/<link[^>]+(?:https:\/\/|manifest.webmanifest|icons\/)[^>]*>/g, '')
             .replace(/<script src="https:[^"]+" defer><\/script>/g, '')
             .replace('</head>', '<script src="regressions.js" defer></script></head>');

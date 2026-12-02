@@ -381,7 +381,7 @@ function onActivate(node, handler) {
     node.addEventListener('keydown', e => {
         if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            handler(e);
+            if (!e.repeat) handler(e);
         }
     });
 }
@@ -525,7 +525,10 @@ function loadOtherState() {
     const sw = readJSON('stopwatchState', null);
     if (sw && typeof sw === 'object' && Number.isFinite(sw.elapsedTime)) {
         const running = !!sw.isRunning && ms(sw.startTime) > 0;
-        const laps = Array.isArray(sw.laps) ? sw.laps.filter(v => Number.isFinite(v) && v >= 0) : [];
+        const laps = [];
+        for (const lap of Array.isArray(sw.laps) ? sw.laps : []) {
+            if (Number.isFinite(lap) && lap >= (laps.at(-1) || 0)) laps.push(lap);
+        }
         state.sw = { acc: ms(sw.elapsedTime), start: running ? sw.startTime : 0, running, laps };
     }
 
@@ -654,19 +657,31 @@ function nextRing(alarm, from = Date.now()) {
     return null;
 }
 
-function arm(alarm) {
+function arm(alarm, restoreWeekly = false) {
     if (!alarm.on) {
         alarm.onceAt = null;
+        alarm.weeklyAt = null;
         armed[alarm.id] = null;
         return;
     }
-    if (alarm.days.some(Boolean)) alarm.onceAt = null;
-    else if (!alarm.onceAt) alarm.onceAt = nextRing(alarm);
-    armed[alarm.id] = alarm.snoozeUntil || alarm.onceAt || nextRing(alarm);
+    if (alarm.days.some(Boolean)) {
+        alarm.onceAt = null;
+        const now = Date.now();
+        // Keep a missed occurrence across reloads. Future times follow the current local timezone.
+        const saved = new Date(alarm.weeklyAt);
+        const missed = restoreWeekly && Number.isFinite(alarm.weeklyAt) && alarm.weeklyAt <= now
+            && saved.getHours() === alarm.h && saved.getMinutes() === alarm.m
+            && alarm.days[(saved.getDay() + 6) % 7];
+        if (!missed) alarm.weeklyAt = nextRing(alarm, now);
+    } else {
+        alarm.weeklyAt = null;
+        if (!alarm.onceAt) alarm.onceAt = nextRing(alarm);
+    }
+    armed[alarm.id] = alarm.snoozeUntil || alarm.onceAt || alarm.weeklyAt;
 }
 
 function armAll() {
-    state.alarms.forEach(arm);
+    state.alarms.forEach(alarm => arm(alarm, true));
     saveAlarms();
     scheduleAlarmTimeout();
     updateWakeLock();
@@ -710,7 +725,8 @@ function checkAlarms() {
         if (now - armed[alarm.id] <= MAX_LATE_MS) continue;
         alarm.snoozeUntil = null;
         if (alarm.days.some(Boolean)) {
-            armed[alarm.id] = nextRing(alarm, now - MAX_LATE_MS - 1);
+            alarm.weeklyAt = nextRing(alarm, now - MAX_LATE_MS - 1);
+            armed[alarm.id] = alarm.weeklyAt;
         } else {
             alarm.on = false;
             arm(alarm);
@@ -1346,8 +1362,9 @@ function toggleTimer() {
     } else {
         const remain = tm.remain > 0 ? tm.remain : timerSetMs();
         if (!remain) return;
-        if ('Notification' in window && Notification.permission === 'default') {
-            Notification.requestPermission();
+        if (window.Notification?.permission === 'default' && typeof Notification.requestPermission === 'function') {
+            try { Promise.resolve(Notification.requestPermission()).catch(() => {}); }
+            catch { /* Notifications may be restricted in embedded pages. */ }
         }
         engine.unlock();
         Object.assign(tm, { running: true, done: false, end: Date.now() + remain, remain, total: tm.remain > 0 ? tm.total : remain });
@@ -1443,7 +1460,8 @@ let swFrame = null;
 
 function swElapsed() {
     const sw = state.sw;
-    return sw.acc + (sw.running ? Date.now() - sw.start : 0);
+    // A backwards system-clock adjustment cannot undo a recorded lap.
+    return Math.max(sw.laps.at(-1) || 0, sw.acc + (sw.running ? Math.max(0, Date.now() - sw.start) : 0));
 }
 
 function formatSw(ms) {
@@ -1465,7 +1483,7 @@ function startSwLoop() {
 function toggleStopwatch() {
     const sw = state.sw;
     if (sw.running) {
-        sw.acc += Date.now() - sw.start;
+        sw.acc = swElapsed();
         sw.running = false;
     } else {
         sw.start = Date.now();
@@ -1506,7 +1524,11 @@ function renderStopwatch() {
     const laps = $('swLaps');
     laps.textContent = '';
     const durations = sw.laps.map((total, i) => total - (i ? sw.laps[i - 1] : 0));
-    const best = Math.min(...durations), worst = Math.max(...durations);
+    let best = Infinity, worst = -Infinity;
+    for (const duration of durations) {
+        best = Math.min(best, duration);
+        worst = Math.max(worst, duration);
+    }
     for (let i = sw.laps.length - 1; i >= Math.max(0, sw.laps.length - 5); i--) {
         const lap = formatSw(durations[i]), total = formatSw(sw.laps[i]);
         const mark = sw.laps.length > 2 && durations[i] === best ? ' best' : sw.laps.length > 2 && durations[i] === worst ? ' worst' : '';
@@ -2173,7 +2195,7 @@ function bindEvents() {
             renderChips();
             return;
         }
-        if (e.target.closest('input, textarea, select, [contenteditable]') || e.ctrlKey || e.metaKey || e.altKey || state.ringing) return;
+        if (e.repeat || e.target.closest('input, textarea, select, [contenteditable]') || e.ctrlKey || e.metaKey || e.altKey || state.ringing) return;
         // Space on a focused button already presses it — don't toggle a second time
         if (e.code === 'Space' && e.target.closest('button, [role="button"], [role="switch"]')) return;
         if (state.tab === 'timer') {
@@ -2329,7 +2351,7 @@ async function init() {
     if (params.has('h') && params.has('m')) {
         const hh = parseInt(params.get('h'), 10), mm = parseInt(params.get('m'), 10);
         if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-            Object.assign(selectedAlarm(), { h: hh, m: mm, onceAt: null, snoozeUntil: null });
+            Object.assign(selectedAlarm(), { h: hh, m: mm, onceAt: null, weeklyAt: null, snoozeUntil: null });
             saveAlarms();
         }
         history.replaceState(null, '', location.pathname + location.hash);
