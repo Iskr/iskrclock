@@ -398,9 +398,11 @@ class IskrSky extends HTMLElement {
       this.cv = document.createElement('canvas'); this.cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;object-fit:cover;object-position:50% 80%';
       this.appendChild(this.cv); this.ctx = this.cv.getContext('2d');
     }
+    // Prepare the actual bitmap before the controls can be shown, even if RAF is delayed.
+    this._resize();
     this.ro = new ResizeObserver(() => this._resize()); this.ro.observe(this);
     this.io = new IntersectionObserver(es => { this._vis = es[es.length - 1].isIntersecting; }); this.io.observe(this);
-    this._vis = true; this._last = 0;
+    this._vis = true;
     const loop = ts => { this.raf = requestAnimationFrame(loop); this._tick(ts); };
     this.raf = requestAnimationFrame(loop);
   }
@@ -413,12 +415,17 @@ class IskrSky extends HTMLElement {
     this.pr = pr; const cw = Math.round(W * pr), ch = Math.round(H * pr);
     this.cv.width = cw; this.cv.height = ch;
     this.far = mk(cw, ch); this.near = mk(cw, ch); this.tmp = mk(cw, ch); this.refl = mk(cw, Math.round(170 * pr));
-    this._need = true; this._drawOnce = true;
+    // Changing canvas dimensions erases its pixels. Repaint in this same update.
+    this._need = true;
+    this._paint(performance.now());
   }
   _tick(ts) {
     if (!this.pr || !this._vis) return;
     if (this._still) { if (!this._need && !this._drawOnce) return; }
     else if (ts - this._last < 33) return;
+    this._paint(ts);
+  }
+  _paint(ts) {
     this._last = ts;
     if (this._need) { this._recolor(); this._need = false; }
     this._frame(this._still ? 40 : ts / 1000);
