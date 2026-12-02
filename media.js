@@ -11,6 +11,10 @@ const corsProxies = [
     'https://api.allorigins.win/raw?url='
 ];
 
+function needsHttpProxy(url) {
+    return url.startsWith('http:') && location.protocol !== 'http:';
+}
+
 function getProxiedURL(url, proxyIndex = 0) {
     return corsProxies[proxyIndex % corsProxies.length] + encodeURIComponent(url);
 }
@@ -163,14 +167,24 @@ function describeFile(name, size, lang = 'ru') {
 }
 
 // ========= LINKS =========
-function extractYouTubeId(urlOrId) {
-    if (!urlOrId) return null;
-    urlOrId = String(urlOrId).trim();
-    if (/^[\w-]{11}$/.test(urlOrId)) {
-        return urlOrId;
-    }
-    const match = urlOrId.match(/(?:youtube\.com\/watch\?(?:.*&)?v=|youtu\.be\/|youtube\.com\/embed\/|youtube\.com\/v\/|youtube\.com\/shorts\/|youtube\.com\/live\/)([\w-]{11})/);
-    return match ? match[1] : null;
+function youtubeLink(value) {
+    let url;
+    const input = /^(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com|youtu\.be)\//i.test(value) ? 'https://' + value : value;
+    try { url = new URL(input); } catch { return null; }
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    const host = url.hostname;
+    const parts = url.pathname.split('/');
+    const short = host === 'youtu.be' || host === 'www.youtu.be';
+    if (!short && !/(^|\.)youtube(?:-nocookie)?\.com$/.test(host)) return null;
+    const vid = short ? parts[1] : url.pathname === '/watch' ? url.searchParams.get('v')
+        : ['v', 'embed', 'shorts', 'live'].includes(parts[1]) ? parts[2] : null;
+    const list = url.searchParams.get('list');
+    return { vid: /^[\w-]{11}$/.test(vid || '') ? vid : null, list: /^[\w-]+$/.test(list || '') ? list : null };
+}
+
+function extractYouTubeId(value) {
+    const input = String(value || '').trim();
+    return /^[\w-]{11}$/.test(input) ? input : youtubeLink(input)?.vid || null;
 }
 
 function hostnameOf(url) {
@@ -185,17 +199,18 @@ function hostnameOf(url) {
 function streamKind(url) {
     if (/^data:application\/vnd\.apple\.mpegurl[;,]/i.test(url)) return 'hls';
     if (url.startsWith('data:')) return 'm3u';
-    if (/\.m3u8($|\?)/i.test(url)) return 'hls';
-    if (/\.(m3u|pls)($|\?)/i.test(url)) return 'm3u';
+    const pathname = url.split(/[?#]/, 1)[0];
+    if (/\.m3u8$/i.test(pathname)) return 'hls';
+    if (/\.(m3u|pls)$/i.test(pathname)) return 'm3u';
     return 'stream';
 }
 
 // Turns pasted text (links separated by spaces, commas or new lines) into playlist items
 function parseLinks(text) {
     return String(text).split(/[\s,]+/).filter(Boolean).map(link => {
-        const list = link.match(/[?&]list=([\w-]+)/);
-        if (list && /youtu/.test(link)) return { k: 'ytlist', list: list[1] };
-        const videoId = /youtu/.test(link) || /^[\w-]{11}$/.test(link) ? extractYouTubeId(link) : null;
+        const youtube = youtubeLink(link);
+        if (youtube?.list) return { k: 'ytlist', list: youtube.list };
+        const videoId = youtube?.vid || (/^[\w-]{11}$/.test(link) ? link : null);
         if (videoId) return { k: 'youtube', vid: videoId };
         if (!/^https?:\/\/\S+$/i.test(link)) return null;
         return { k: streamKind(link), url: link };
@@ -205,6 +220,7 @@ function parseLinks(text) {
 // Parse an M3U / PLS playlist and extract the first stream URL
 async function parsePlaylistFile(url, proxyIndex = 0, signal) {
     let text;
+    let base = url;
     if (url.startsWith('data:')) {
         const comma = url.indexOf(',');
         const header = url.slice(0, comma), payload = url.slice(comma + 1);
@@ -216,14 +232,15 @@ async function parsePlaylistFile(url, proxyIndex = 0, signal) {
         }
     } else {
         let response;
-        if (url.startsWith('http:')) {
+        if (needsHttpProxy(url)) {
             response = await fetch(getProxiedURL(url, proxyIndex), { signal });
         } else {
-            // https: directly; a server without CORS headers is read through a proxy
+            // Try the original address first. Only cross-origin failures can benefit from a CORS proxy.
             try {
                 response = await fetch(url, { signal });
+                base = response.url || url;
             } catch (e) {
-                if (signal && signal.aborted) throw e;
+                if (signal?.aborted || new URL(url).origin === location.origin) throw e;
                 response = await fetch(getProxiedURL(url, proxyIndex), { signal });
             }
         }
@@ -243,7 +260,7 @@ async function parsePlaylistFile(url, proxyIndex = 0, signal) {
         const entry = value.match(/^File\d+\s*=\s*(.+)$/i);
         if (!entry && /^[\w-]+\s*=/.test(value)) continue;
         try {
-            const stream = new URL(entry ? entry[1] : value, url);
+            const stream = new URL(entry ? entry[1] : value, base);
             if (/^https?:$/.test(stream.protocol)) return stream.href;
         } catch (e) { /* relative paths in local playlist files have no network base */ }
     }
@@ -276,7 +293,8 @@ function readJSON(key, fallback) {
 function loadCustomStations() {
     const stations = readJSON(STATIONS_KEY, []);
     if (!Array.isArray(stations)) return [];
-    return stations.filter(s => s && Array.isArray(s.items)).map(s => ({ ...s, items: s.items.filter(validItem) }));
+    return stations.filter(s => s && Array.isArray(s.items) && (typeof s.id === 'string' || Number.isFinite(s.id)))
+        .map(s => ({ ...s, id: String(s.id), items: s.items.filter(validItem) }));
 }
 
 function validItem(item) {
@@ -401,7 +419,7 @@ async function migrateCustomStations(dbReady) {
 }
 
 function findCustomStation(key, stations = loadCustomStations()) {
-    if (!key || !key.startsWith('custom-')) return null;
+    if (typeof key !== 'string' || !key.startsWith('custom-')) return null;
     const id = key.slice('custom-'.length);
     return stations.find(station => station.id === id) || null;
 }
@@ -520,7 +538,7 @@ function ensureHls() {
 function makeProxyLoader(Hls, proxyIndex) {
     return class extends Hls.DefaultConfig.loader {
         load(context, config, callbacks) {
-            if (context.url.startsWith('http:')) {
+            if (needsHttpProxy(context.url)) {
                 context.url = getProxiedURL(context.url, proxyIndex);
             }
             super.load(context, config, callbacks);
@@ -676,6 +694,10 @@ function createAudioAdapter(url, ctx, onDestroy, options = {}) {
 }
 
 async function createHlsAdapter(url, ctx, proxyIndex = 0) {
+    // Native HLS can start even when a CDN is offline or still loading.
+    if (!window.Hls && document.createElement('audio').canPlayType('application/vnd.apple.mpegurl')) {
+        return ctx.isCurrent() ? createAudioAdapter(url, ctx) : null;
+    }
     let Hls = null;
     try {
         Hls = await ensureHls();
@@ -696,7 +718,7 @@ async function createHlsAdapter(url, ctx, proxyIndex = 0) {
 
     const audio = new Audio();
     const config = { enableWorker: true, lowLatencyMode: true };
-    if (url.startsWith('http:')) {
+    if (needsHttpProxy(url)) {
         config.loader = makeProxyLoader(Hls, proxyIndex);
     }
     const hls = new Hls(config);
@@ -808,7 +830,7 @@ async function createStreamAdapter(streamUrl, ctx, attempt) {
     if (streamKind(url) === 'hls') {
         return createHlsAdapter(url, ctx, proxyIndex);
     }
-    return createAudioAdapter(url.startsWith('http:') ? getProxiedURL(url, proxyIndex) : url, ctx);
+    return createAudioAdapter(needsHttpProxy(url) ? getProxiedURL(url, proxyIndex) : url, ctx);
 }
 
 async function createItemAdapter(item, ctx, attempt) {

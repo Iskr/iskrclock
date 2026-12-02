@@ -386,8 +386,10 @@ class IskrSky extends HTMLElement {
   attributeChangedCallback(n, o, v) { this[n] = v; }
   connectedCallback() {
     Object.assign(this.style, { display: 'block', position: 'relative', width: '100%', height: '100%', overflow: 'hidden' });
-    this.cv = document.createElement('canvas'); this.cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;object-fit:cover;object-position:50% 80%';
-    this.appendChild(this.cv); this.ctx = this.cv.getContext('2d');
+    if (!this.cv) {
+      this.cv = document.createElement('canvas'); this.cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;object-fit:cover;object-position:50% 80%';
+      this.appendChild(this.cv); this.ctx = this.cv.getContext('2d');
+    }
     this.ro = new ResizeObserver(() => this._resize()); this.ro.observe(this);
     this.io = new IntersectionObserver(es => { this._vis = es[es.length - 1].isIntersecting; }); this.io.observe(this);
     this._vis = true; this._last = 0;

@@ -211,6 +211,123 @@
                 check(played.length === 2 && played[1].endsWith('/second'), 'old track kept playing');
             } finally { engine.stop(); window.Audio = original; }
         });
+        await test('A weekly deadline survives reload and is consumed just once', () => {
+            const now = new Date();
+            const alarm = newAlarm(now.getHours(), now.getMinutes());
+            alarm.days.fill(true);
+            useAlarm(alarm);
+            alarm.weeklyAt = new Date(now).setSeconds(0, 0);
+            saveAlarms();
+            loadAlarms({});
+            armAll();
+            checkAlarms();
+            try { check(state.ringing === alarm.id, 'reload skipped this occurrence'); }
+            finally { if (state.ringing) finishRing(false); }
+            loadAlarms({});
+            armAll();
+            checkAlarms();
+            check(!state.ringing && armed[alarm.id] > Date.now(), 'same occurrence rang twice');
+        });
+        await test('Held keys do not add stopwatch laps or restart the timer', () => {
+            const repeat = code => document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, repeat: true, code }));
+            setTab('stopwatch');
+            resetStopwatch();
+            toggleStopwatch();
+            repeat('KeyL');
+            check(!state.sw.laps.length, 'repeated lap');
+            resetStopwatch();
+            setTab('timer');
+            resetTimer();
+            repeat('Space');
+            check(!state.timer.running, 'repeated timer toggle');
+        });
+        await test('Stopwatch tolerates old laps, clock rollback and a large history', () => {
+            try {
+                writeJSON('stopwatchState', { elapsedTime: 50, startTime: Date.now() + 60000,
+                    isRunning: true, laps: [40, 100, 30, null] });
+                loadOtherState();
+                check(swElapsed() >= 100 && state.sw.laps.length === 2, 'negative time or lap');
+                toggleStopwatch();
+                check(swElapsed() >= 100, 'pause lost recorded lap');
+                state.sw.laps = Array.from({ length: 180000 }, (_, i) => i);
+                renderStopwatch();
+                check($('swLaps').children.length === 5, 'large lap history');
+            } finally { resetStopwatch(); }
+        });
+        await test('Unavailable notification permission does not prevent starting a timer', () => {
+            const descriptor = Object.getOwnPropertyDescriptor(window, 'Notification');
+            try {
+                Object.defineProperty(window, 'Notification', { configurable: true, value: {
+                    permission: 'default', requestPermission() { throw new Error('restricted'); }
+                } });
+                toggleTimer();
+                check(state.timer.running, 'timer did not start');
+            } finally {
+                resetTimer();
+                if (descriptor) Object.defineProperty(window, 'Notification', descriptor);
+                else delete window.Notification;
+            }
+        });
+        await test('Numeric legacy station IDs remain selectable after migration', async () => {
+            writeJSON(STATIONS_KEY, [{ id: 17, type: 'radio', name: 'Radio', url: 'https://radio.example/live' }]);
+            const keys = await migrateCustomStations(true);
+            check(findCustomStation(keys['custom-0'])?.name === 'Radio', 'station lost');
+            openEditor('17');
+            check(editedStation()?.name === 'Radio', 'editor cannot open migrated station');
+        });
+        await test('Link classification respects the hostname, path and URL fragment', () => {
+            const [video, legacy, playlist, radio, hls, pls] = parseLinks([
+                'https://youtu.be/123456789ab', 'youtube.com/watch?v=123456789ab',
+                'https://music.youtube.com/playlist?list=PL42', 'https://radio.example/youtube?list=live',
+                'https://radio.example/live.m3u8#main', 'https://radio.example/live.pls#main'
+            ].join('\n'));
+            check(video.vid === '123456789ab' && legacy.vid === video.vid && playlist.list === 'PL42', 'YouTube link');
+            check(radio.k === 'stream' && hls.k === 'hls' && pls.k === 'm3u', 'radio link');
+            check(streamKind('https://radio.example/live?file=a.m3u8') === 'stream', 'misread query as path');
+        });
+        await test('A redirected remote playlist uses its final directory', async () => {
+            const original = window.fetch;
+            try {
+                window.fetch = async () => ({ ok: true, url: 'https://cdn.example/dir/list.m3u', text: async () => 'live' });
+                const stream = await parsePlaylistFile('https://radio.example/start.m3u');
+                check(stream === 'https://cdn.example/dir/live', stream);
+            } finally { window.fetch = original; }
+        });
+        await test('Native HLS starts without waiting for a script download', async () => {
+            const original = HTMLMediaElement.prototype.canPlayType, ensure = ensureHls, create = createAudioAdapter;
+            try {
+                HTMLMediaElement.prototype.canPlayType = () => 'probably';
+                let loads = 0;
+                ensureHls = async () => { loads++; throw new Error('offline'); };
+                createAudioAdapter = url => ({ url });
+                const media = await createHlsAdapter('https://radio.example/live.m3u8', { isCurrent: () => true });
+                check(!loads && media.url.endsWith('live.m3u8'), 'waited for the CDN');
+            } finally { HTMLMediaElement.prototype.canPlayType = original; ensureHls = ensure; createAudioAdapter = create; }
+        });
+        await test('Landscape reconnects with one canvas', () => {
+            const canvas = sky.querySelector('canvas'), parent = sky.parentNode, sibling = sky.nextSibling;
+            sky.remove();
+            parent.insertBefore(sky, sibling);
+            check(sky.querySelectorAll('canvas').length === 1 && sky.cv === canvas, 'canvas duplicated');
+        });
+        await test('Both languages cover all labelled controls and sleep alarms cross midnight', () => {
+            const original = lang;
+            try {
+                for (lang of ['en', 'ru']) {
+                    applyLanguage();
+                    for (const attr of ['data-i18n', 'data-i18n-aria', 'data-i18n-placeholder']) {
+                        for (const node of document.querySelectorAll('[' + attr + ']')) {
+                            check(typeof t(node.getAttribute(attr)) === 'string', lang + ' ' + node.getAttribute(attr));
+                        }
+                    }
+                }
+                setTab('sleep');
+                Object.assign(state.sleep, { mode: 'bed', h: 23, m: 45 });
+                renderSleep();
+                $('slCards').querySelector('.sl-add').click();
+                check(selectedAlarm().h === 4 && selectedAlarm().m === 30, 'wrong alarm after midnight');
+            } finally { lang = original; applyLanguage(); }
+        });
         await test('Leap-year December 31 has its own landscape day', () => {
             check(dayOfYear(new Date(2028, 11, 31)) === 366, 'wrong day');
         });
