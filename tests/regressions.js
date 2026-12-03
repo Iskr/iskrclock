@@ -205,6 +205,138 @@
                 ctx.createBufferSource = makeSource;
             }
         });
+        await test('An hour of failed radio retries keeps one backup loop and snooze cancels retries', async () => {
+            const ctx = engine.unlock();
+            const makeSource = ctx.createBufferSource, makeBuffer = ctx.createBuffer;
+            const originalAudio = window.Audio;
+            const now = Date.now;
+            const later = window.setTimeout, cancel = window.clearTimeout;
+            const every = window.setInterval, cancelEvery = window.clearInterval;
+            const retries = new Map(), supervisors = new Map(), buffers = [];
+            const retryDelays = [...PLAYBACK.RETRY_DELAYS_MS, PLAYBACK.BACKGROUND_RETRY_MS];
+            let nextId = -1, time = now(), activeMedia = 0, peakMedia = 0, allocations = 0;
+            let source, lastConnection, connectionCount = 0, stops = 0, disconnects = 0;
+            let peakSources = 0;
+            const release = () => Promise.resolve().then(() => Promise.resolve());
+            const retry = async () => {
+                check(retries.size === 1, 'expected exactly one scheduled retry');
+                const [id, { fn, delay }] = retries.entries().next().value;
+                retries.delete(id);
+                time += delay;
+                fn();
+                await release();
+                return lastConnection;
+            };
+            const waitForBackup = async () => {
+                for (let i = 0; i < 10 && !engine.getState().fallback && retries.size; i++) {
+                    const radio = await retry();
+                    radio.dispatchEvent(new Event('error'));
+                    for (const tick of supervisors.values()) tick();
+                }
+                check(engine.getState().fallback, 'transient radio outage did not start backup');
+            };
+            try {
+                Date.now = () => time;
+                window.setTimeout = (fn, delay, ...args) => {
+                    if (!retryDelays.includes(delay)) return later(fn, delay, ...args);
+                    const id = nextId--;
+                    retries.set(id, { fn: () => fn(...args), delay });
+                    return id;
+                };
+                window.clearTimeout = id => { if (id < 0) retries.delete(id); else cancel(id); };
+                window.setInterval = (fn, delay, ...args) => {
+                    if (delay !== 1000) return every(fn, delay, ...args);
+                    const id = nextId--;
+                    supervisors.set(id, () => fn(...args));
+                    return id;
+                };
+                window.clearInterval = id => { if (id < 0) supervisors.delete(id); else cancelEvery(id); };
+                window.Audio = class extends EventTarget {
+                    constructor() {
+                        super();
+                        lastConnection = this;
+                        connectionCount++;
+                        peakMedia = Math.max(peakMedia, ++activeMedia);
+                    }
+                    play() { return Promise.resolve(); }
+                    pause() {}
+                    load() {}
+                    removeAttribute(name) {
+                        if (name === 'src') {
+                            check(!this.released, 'radio adapter released twice');
+                            this.released = true;
+                            activeMedia--;
+                        }
+                    }
+                };
+                ctx.createBuffer = function (...args) { allocations++; return makeBuffer.apply(this, args); };
+                try {
+                    ctx.createBufferSource = function () {
+                        const node = makeSource.call(this);
+                        const stop = node.stop, disconnect = node.disconnect;
+                        node.stop = function () { stops++; return stop.call(this); };
+                        node.disconnect = function () { disconnects++; return disconnect.call(this); };
+                        const start = node.start;
+                        node.start = function (...args) {
+                            buffers.push(this.buffer);
+                            peakSources = Math.max(peakSources, buffers.length - stops);
+                            return start.apply(this, args);
+                        };
+                        source = node;
+                        return node;
+                    };
+                    const alarm = newAlarm(7, 0);
+                    useAlarm(alarm);
+                    saveCustomStations([{ id: 'flaky', name: 'Flaky radio', items: [{ k: 'stream', url: 'https://radio.example/live' }] }]);
+                    alarm.station = 'custom-flaky';
+                    armed[alarm.id] = time - 10;
+                    checkAlarms();
+                    await release();
+                    const initial = lastConnection;
+                    initial.dispatchEvent(new Event('playing'));
+                    check(state.ringing === alarm.id && !engine.getState().fallback, 'radio did not start');
+                    initial.dispatchEvent(new Event('error'));
+                    await waitForBackup();
+                    const beginning = time;
+                    for (let i = 0; i < 180; i++) {
+                        const radio = await retry();
+                        radio.dispatchEvent(new Event('error'));
+                        for (const tick of supervisors.values()) tick();
+                        check(engine.getState().fallback && activeMedia === 0, 'backup lost or radio not released');
+                    }
+                    check(time - beginning >= 60 * 60000 && buffers.length === 1 && stops === 0 &&
+                        source.loop && source.buffer.duration === 3 && peakMedia === 1 && peakSources === 1,
+                        'hour of retries allocated extra audio or interrupted backup');
+                    const radio = await retry();
+                    radio.dispatchEvent(new Event('playing'));
+                    check(!engine.getState().fallback && stops === 1 && disconnects === 1, 'recovery left backup connected');
+                    radio.dispatchEvent(new Event('error'));
+                    await waitForBackup();
+                    check(buffers.length === 2 && buffers[0] === buffers[1] && allocations === 0,
+                        'second outage did not reuse the existing sample buffer');
+                    const staleRetry = retries.values().next().value.fn;
+                    const count = connectionCount;
+                    $('ringSnooze').click();
+                    staleRetry();
+                    await release();
+                    check(!state.ringing && alarm.snoozeUntil > time && !engine.getState().playing &&
+                        connectionCount === count && !retries.size && !supervisors.size &&
+                        stops === 2 && disconnects === 2 && activeMedia === 0,
+                        'snooze left a pending retry or live audio');
+                } finally {
+                    if (state.ringing) finishRing(false); else engine.stop();
+                    ctx.createBuffer = makeBuffer;
+                }
+            } finally {
+                Date.now = now;
+                window.Audio = originalAudio;
+                window.setTimeout = later;
+                window.clearTimeout = cancel;
+                window.setInterval = every;
+                window.clearInterval = cancelEvery;
+                ctx.createBufferSource = makeSource;
+            }
+        });
         await test('Disabling an alarm while a wake lock request is pending releases the lock', async () => {
             const alarm = newAlarm(8, 0);
             alarm.on = false;
